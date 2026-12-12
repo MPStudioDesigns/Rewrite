@@ -1,0 +1,123 @@
+import { scanLyricsForensically } from "./forensicScanner";
+import type { SongRecord } from "../types";
+
+export function createSampleSongs(): SongRecord[] {
+  const now = new Date().toISOString();
+
+  const indieAiDraft = [
+    "Sure! Here are some indie folk lyrics about missing someone in the city:",
+    "**Verse 1:**",
+    "Walking\u200B alone beneath the n\u0435on lights tonight",
+    "Where shadows dance across the empty street",
+    "I hear the whispers in the wind—so cold and bright",
+    "Chasing ghosts of yesterday beneath my feet",
+    "",
+    "[Chorus: Emotional Indie Folk, Soft Acoustic Guitar, Raspy Vocals]",
+    "We are rising from the ashes of this fire",
+    "Holding on to every burning desire",
+    "Through the shattered glass and midnight rain",
+    "I'm drowning in silence, carrying the pain",
+    "",
+    "[Verse 2]",
+    "While the city sleeps I trace the echoes of the past",
+    "A symphony of memories that fade into the dark",
+    "Building paper crowns that were never meant to last",
+    "Waiting for the stars align to reignite the spark",
+    "",
+    "[Bridge]",
+    "Take these broken wings and fly into the crimson sky",
+    "No more hollow echo, no more tears like rain",
+    "Scars on my soul underneath the velvet sky",
+    "I'm breaking these chains to feel alive again",
+  ].join("\n");
+
+  const popAiDraft = [
+    "[Verse 1: Upbeat Synth Pop, Shimmering Pads]",
+    "Electric veins are pulsing in the dead of night",
+    "We set the night on fire, burning bright",
+    "Static in my head, a digital ghost on my phone",
+    "Turned my beating heart right into cold stone",
+    "",
+    "[Chorus]",
+    "We're dancing in the dark until the morning light",
+    "Everything's a neon glow, everything feels right",
+    "Heartbeat racing faster through the golden hour",
+    "Watch us paint the velvet night with endless power",
+    "",
+    "[Verse 2]",
+    "Concrete jungle calling out my faded name",
+    "Playing with the embers of an old flame",
+    "Caught inside a labyrinth of silver lining lies",
+    "Searching for an answer in those painted skies",
+  ].join("\n");
+
+  const hipHopScrubbedDemo = [
+    "[Verse 1]",
+    "Quarter past two, bus brakes hiss on Fourth and Pine",
+    "Steam off the manhole covers blurring out the yellow line",
+    "Receipts balled up in my denim pocket, ink half gone",
+    "Three missed calls from my cousin since the shift came on",
+    "",
+    "[Chorus]",
+    "Keep the porch light amber till the kettle starts to sing",
+    "Heavy keys on the counter don't mean a damn thing",
+    "Same cracked dashboard, same tape stuck on track four",
+    "You only know what a lock weighs once you leave the door",
+    "",
+    "[Verse 2]",
+    "Cold diner mug with a hairline chip along the rim",
+    "Rain tapping steady on the awning while the bulbs go dim",
+    "Folded up the map because the exits all look strange",
+    "Trading loud promises for pocketfuls of quiet change",
+  ].join("\n");
+
+  return [
+    {
+      id: "sample-indie-01",
+      title: "Neon Shadows (AI Draft)",
+      artist: "Suno Export #14",
+      genre: "Indie / Folk",
+      status: "Draft",
+      originalLyrics: indieAiDraft,
+      currentLyrics: indieAiDraft,
+      lockedLines: [],
+      notes:
+        "Generated from an AI prompt — loaded with classic clichés, a hidden U+200B zero-width watermark, a Cyrillic 'е' homoglyph, ChatGPT preamble, and verbose Suno style tags. Click 'Scrub Artifacts' or 'AI Scrub' to watch Rewrite clean it.",
+      tags: ["suno-draft", "needs-scrub"],
+      aiRiskScore: scanLyricsForensically(indieAiDraft).aiRiskScore,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: "sample-pop-02",
+      title: "Midnight Static (AI Draft)",
+      artist: "ChatGPT Session",
+      genre: "Pop / Modern",
+      status: "Scanning",
+      originalLyrics: popAiDraft,
+      currentLyrics: popAiDraft,
+      lockedLines: [],
+      notes: "Synth-pop hook draft with heavy AI clichés and predictable fire/desire & night/light rhymes.",
+      tags: ["synth-pop", "hook-pass"],
+      aiRiskScore: scanLyricsForensically(popAiDraft).aiRiskScore,
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: "sample-clean-03",
+      title: "Fourth & Pine (Scrubbed Example)",
+      artist: "Studio Master",
+      genre: "Hip-Hop / Rap",
+      status: "Studio Ready",
+      originalLyrics: hipHopScrubbedDemo,
+      currentLyrics: hipHopScrubbedDemo,
+      lockedLines: [6, 7],
+      notes:
+        "Reference example showing what a fully scrubbed, concrete, grounded human lyric sheet looks like — notice the low AI Risk Score and high concrete imagery ratio.",
+      tags: ["reference", "clean"],
+      aiRiskScore: scanLyricsForensically(hipHopScrubbedDemo).aiRiskScore,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}

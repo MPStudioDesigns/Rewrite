@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# OS / Editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Local downloaded models & test DBs
+*.gguf
+*.sqlite
+*.db
