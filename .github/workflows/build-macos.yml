@@ -8,12 +8,15 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   test-frontend-and-rust:
     name: Verify TypeScript, Vitest & Rust Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -43,7 +46,6 @@ jobs:
 
   build-macos:
     name: Build macOS Bundle (${{ matrix.label }})
-    needs: test-frontend-and-rust
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -54,7 +56,7 @@ jobs:
           - label: Intel (x64)
             target: x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -78,11 +80,41 @@ jobs:
       - name: Build macOS .app and .dmg
         run: npx tauri build --target ${{ matrix.target }} --bundles app,dmg
 
-      - name: Upload macOS .dmg and .app artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload macOS .dmg artifact
+        uses: actions/upload-artifact@v7
         with:
           name: Rewrite-macOS-${{ matrix.target }}
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           retention-days: 30
+
+  publish-release:
+    name: Publish macOS .dmg Release
+    needs: [test-frontend-and-rust, build-macos]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download Apple Silicon .dmg
+        uses: actions/download-artifact@v7
+        with:
+          name: Rewrite-macOS-aarch64-apple-darwin
+          path: release-assets
+
+      - name: Download Intel .dmg
+        uses: actions/download-artifact@v7
+        with:
+          name: Rewrite-macOS-x86_64-apple-darwin
+          path: release-assets
+
+      - name: Publish v1.0.0 macOS installers to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh release-assets
+          if gh release view v1.0.0 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload v1.0.0 release-assets/*.dmg --clobber --repo "${{ github.repository }}"
+          else
+            gh release create v1.0.0 release-assets/*.dmg \
+              --repo "${{ github.repository }}" \
+              --title "Rewrite v1.0.0 — macOS Studio Installer" \
+              --notes "Download the **.dmg** for your Mac:\n- **Apple Silicon (M1/M2/M3/M4)**: \`Rewrite_1.0.0_aarch64.dmg\`\n- **Intel Mac**: \`Rewrite_1.0.0_x64.dmg\`\n\nOpen the \`.dmg\`, drag **Rewrite** into Applications, and on first launch Control-click **Rewrite** → **Open** (or run \`xattr -cr /Applications/Rewrite.app\`)."
+          fi
