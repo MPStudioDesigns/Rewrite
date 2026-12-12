@@ -1,6 +1,6 @@
 [package]
 name = "rewrite-studio"
-version = "1.0.0"
+version = "1.0.1"
 description = "Rewrite — macOS Local AI Lyric Scanner & Humanizing Scrubber Studio"
 authors = ["MPStudioDesigns"]
 license = "MIT"

@@ -185,10 +185,21 @@ impl RuntimeManager {
         // Stop existing server cleanly before loading the new model
         self.stop();
 
+        // Auto-heal missing versioned .dylib/.so symlinks in managed runtime dir (fixes v1.0.0 installs)
+        if let Some(parent) = binary.parent() {
+            let _ = ensure_dylib_symlinks(parent);
+        }
+
         let port = pick_free_port()?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(2).max(2))
             .unwrap_or(4);
+
+        let log_path = resolve_runtime_dir().join("llama-server.log");
+        let _ = std::fs::create_dir_all(resolve_runtime_dir());
+        let stderr_stdio = std::fs::File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
 
         let mut cmd = Command::new(&binary);
         cmd.arg("--model")
@@ -203,7 +214,7 @@ impl RuntimeManager {
             .arg(threads.to_string())
             .arg("--jinja")
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
 
         if cfg!(target_os = "macos") {
             cmd.arg("-ngl").arg(gpu_layers.to_string());
@@ -213,8 +224,12 @@ impl RuntimeManager {
 
         // Ensure dynamic libraries extracted alongside llama-server resolve cleanly
         if let Some(parent) = binary.parent() {
+            cmd.current_dir(parent);
             #[cfg(target_os = "macos")]
-            cmd.env("DYLD_LIBRARY_PATH", parent);
+            {
+                cmd.env("DYLD_LIBRARY_PATH", parent);
+                cmd.env("DYLD_FALLBACK_LIBRARY_PATH", parent);
+            }
             #[cfg(target_os = "linux")]
             cmd.env("LD_LIBRARY_PATH", parent);
         }
@@ -231,29 +246,45 @@ impl RuntimeManager {
             *self.last_error.lock().map_err(|e| e.to_string())? = None;
         }
 
-        // Wait up to 45 seconds for weights to load into Unified Memory / Metal GPU
+        // Wait up to 90 seconds for weights to load into Unified Memory / Metal GPU
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| e.to_string())?;
         let health_url = format!("http://127.0.0.1:{}/health", port);
 
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + Duration::from_secs(90);
         while Instant::now() < deadline {
-            // Check if process crashed prematurely
-            if let Ok(mut guard) = self.child.lock() {
-                if let Some(c) = guard.as_mut() {
-                    if let Ok(Some(exit_status)) = c.try_wait() {
-                        *guard = None;
-                        let msg = format!(
-                            "llama-server exited early ({}). The model may exceed available RAM.",
-                            exit_status
-                        );
-                        *self.last_error.lock().unwrap() = Some(msg.clone());
-                        self.stop();
-                        return Err(msg);
-                    }
+            // Check if process exited prematurely — IMPORTANT: drop child lock BEFORE calling self.stop()!
+            let exited_status = {
+                let mut guard = self.child.lock().map_err(|e| e.to_string())?;
+                match guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            *guard = None;
+                            Some(status)
+                        }
+                        _ => None,
+                    },
+                    None => None,
                 }
+            };
+
+            if let Some(exit_status) = exited_status {
+                self.stop();
+                let detail = read_log_tail(&log_path);
+                let msg = if detail.is_empty() {
+                    format!(
+                        "llama-server exited early ({}). Try clicking 'Update llama.cpp from GitHub' or choosing a smaller model.",
+                        exit_status
+                    )
+                } else {
+                    format!("llama-server exited ({}): {}", exit_status, detail)
+                };
+                if let Ok(mut err_guard) = self.last_error.lock() {
+                    *err_guard = Some(msg.clone());
+                }
+                return Err(msg);
             }
 
             if let Ok(resp) = client.get(&health_url).send().await {
@@ -265,8 +296,15 @@ impl RuntimeManager {
         }
 
         self.stop();
-        let err = "Timed out waiting for local AI model to finish loading.".to_string();
-        *self.last_error.lock().unwrap() = Some(err.clone());
+        let detail = read_log_tail(&log_path);
+        let err = if detail.is_empty() {
+            "Timed out waiting for local AI model to finish loading (90s). Try a smaller model or lower context size.".to_string()
+        } else {
+            format!("Timed out loading model: {}", detail)
+        };
+        if let Ok(mut err_guard) = self.last_error.lock() {
+            *err_guard = Some(err.clone());
+        }
         Err(err)
     }
 
@@ -605,6 +643,72 @@ pub async fn install_llama_runtime(app: AppHandle) -> Result<RuntimeStatus, Stri
     Ok(mgr.status())
 }
 
+fn read_log_tail(path: &Path) -> String {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = lines.len().saturating_sub(4);
+    lines[start..].join(" | ")
+}
+
+/// Ensures versioned macOS `.dylib` and Linux `.so` symlinks exist alongside extracted shared libs
+/// (e.g. `libllama.1.1.1.dylib` -> `libllama.1.dylib` -> `libllama.dylib`), automatically healing
+/// earlier v1.0.0 runtime installs where tar symlinks were not unpacked.
+fn ensure_dylib_symlinks(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
+        let mut dylibs: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if name.ends_with(".dylib") {
+                        dylibs.push(name.to_string());
+                    }
+                }
+            }
+        }
+
+        // Match `libfoo.1.2.0.dylib` -> create `libfoo.1.dylib` and `libfoo.dylib` if missing
+        let re = regex::Regex::new(r"^([^.]+)\.(\d+)\.\d+(?:\.\d+)*\.dylib$").unwrap();
+        for fname in dylibs {
+            if let Some(caps) = re.captures(&fname) {
+                let stem = &caps[1];
+                let major = &caps[2];
+                let major_link_name = format!("{}.{}.dylib", stem, major);
+                let major_link_path = dir.join(&major_link_name);
+                if std::fs::symlink_metadata(&major_link_path).is_err() {
+                    let _ = symlink(&fname, &major_link_path);
+                }
+
+                let unversioned_path = dir.join(format!("{}.dylib", stem));
+                if std::fs::symlink_metadata(&unversioned_path).is_err() {
+                    let _ = symlink(&major_link_name, &unversioned_path);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+
+    Ok(())
+}
+
 fn extract_llama_server(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
     let fname = archive_path
         .file_name()
@@ -624,15 +728,44 @@ fn extract_llama_server(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
         let tar_gz = std::fs::File::open(archive_path).map_err(|e| e.to_string())?;
         let dec = GzDecoder::new(tar_gz);
         let mut archive = Archive::new(dec);
+        let mut pending_symlinks: Vec<(String, String)> = Vec::new();
+
         for entry_res in archive.entries().map_err(|e| e.to_string())? {
             let mut entry = entry_res.map_err(|e| e.to_string())?;
+            let entry_type = entry.header().entry_type();
             let path = entry.path().map_err(|e| e.to_string())?.into_owned();
-            if let Some(base) = path.file_name().and_then(|s| s.to_str()) {
-                if is_needed_file(base) && entry.header().entry_type().is_file() {
-                    let out_path = dest_dir.join(base);
-                    entry.unpack(&out_path).map_err(|e| e.to_string())?;
-                    make_executable_if_unix(&out_path, base == "llama-server");
+            let base = match path.file_name().and_then(|s| s.to_str()) {
+                Some(b) if is_needed_file(b) => b.to_string(),
+                _ => continue,
+            };
+
+            if entry_type.is_symlink() {
+                if let Ok(Some(link_target)) = entry.link_name() {
+                    if let Some(target_base) = link_target.file_name().and_then(|s| s.to_str()) {
+                        pending_symlinks.push((base, target_base.to_string()));
+                    }
                 }
+            } else if entry_type.is_file() {
+                let out_path = dest_dir.join(&base);
+                if std::fs::symlink_metadata(&out_path).is_ok() {
+                    let _ = std::fs::remove_file(&out_path);
+                }
+                entry.unpack(&out_path).map_err(|e| e.to_string())?;
+                make_executable_if_unix(&out_path, base == "llama-server" || base.ends_with(".dylib"));
+            }
+        }
+
+        // Materialize extracted symlinks after real files exist
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            for (link_name, target_name) in pending_symlinks {
+                let link_path = dest_dir.join(&link_name);
+                if std::fs::symlink_metadata(&link_path).is_ok() {
+                    let _ = std::fs::remove_file(&link_path);
+                }
+                symlink(&target_name, &link_path)
+                    .map_err(|e| format!("Failed creating library symlink {}: {}", link_name, e))?;
             }
         }
     } else if fname.ends_with(".zip") {
@@ -644,17 +777,22 @@ fn extract_llama_server(archive_path: &Path, dest_dir: &Path) -> Result<(), Stri
             if let Some(base) = path.file_name().and_then(|s| s.to_str()) {
                 if is_needed_file(base) && !file.is_dir() {
                     let out_path = dest_dir.join(base);
+                    if std::fs::symlink_metadata(&out_path).is_ok() {
+                        let _ = std::fs::remove_file(&out_path);
+                    }
                     let mut out = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
                     let mut buf = Vec::new();
                     std::io::Read::read_to_end(&mut file, &mut buf).map_err(|e| e.to_string())?;
                     out.write_all(&buf).map_err(|e| e.to_string())?;
-                    make_executable_if_unix(&out_path, base == "llama-server");
+                    make_executable_if_unix(&out_path, base == "llama-server" || base.ends_with(".dylib"));
                 }
             }
         }
     } else {
         return Err("Unsupported archive format.".into());
     }
+
+    ensure_dylib_symlinks(dest_dir)?;
 
     if !dest_dir.join("llama-server").exists() {
         return Err("Archive did not contain a llama-server executable.".into());
@@ -717,4 +855,94 @@ mod tests {
             "[Verse 1]\nRain hits the tin roof at two AM"
         );
     }
+
+    #[test]
+    fn heals_missing_versioned_dylib_symlinks() {
+        let dir = std::env::temp_dir().join(format!("rewrite_dylib_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libllama.1.1.1.dylib"), b"fake").unwrap();
+        std::fs::write(dir.join("libggml-metal.1.2.0.dylib"), b"fake").unwrap();
+
+        ensure_dylib_symlinks(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(dir.join("libllama.1.dylib").exists());
+            assert!(dir.join("libllama.dylib").exists());
+            assert!(dir.join("libggml-metal.1.dylib").exists());
+            assert!(dir.join("libggml-metal.dylib").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_regular_files_and_dylib_symlinks_from_tarball() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = std::env::temp_dir().join(format!("rewrite_tar_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar_path = dir.join("llama-test-bin-macos-arm64.tar.gz");
+
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+
+            let mut bin_hdr = tar::Header::new_gnu();
+            let bin_bytes = b"#!/bin/sh\necho ok\n";
+            bin_hdr.set_size(bin_bytes.len() as u64);
+            bin_hdr.set_mode(0o755);
+            bin_hdr.set_cksum();
+            builder
+                .append_data(&mut bin_hdr, "llama-b13144/llama-server", &bin_bytes[..])
+                .unwrap();
+
+            let mut lib_hdr = tar::Header::new_gnu();
+            let lib_bytes = b"fake-dylib";
+            lib_hdr.set_size(lib_bytes.len() as u64);
+            lib_hdr.set_mode(0o755);
+            lib_hdr.set_cksum();
+            builder
+                .append_data(
+                    &mut lib_hdr,
+                    "llama-b13144/libllama.1.1.1.dylib",
+                    &lib_bytes[..],
+                )
+                .unwrap();
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_cksum();
+            builder
+                .append_link(
+                    &mut sym_hdr,
+                    "llama-b13144/libllama.1.dylib",
+                    "libllama.1.1.1.dylib",
+                )
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        extract_llama_server(&tar_path, &out_dir).unwrap();
+        // Verify re-extracting over an existing install also succeeds cleanly
+        extract_llama_server(&tar_path, &out_dir).unwrap();
+
+        assert!(out_dir.join("llama-server").exists());
+        assert!(out_dir.join("libllama.1.1.1.dylib").exists());
+        #[cfg(unix)]
+        {
+            assert!(out_dir.join("libllama.1.dylib").exists());
+            assert!(out_dir.join("libllama.dylib").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+

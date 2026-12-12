@@ -796,6 +796,7 @@ export const App: React.FC = () => {
       handleUpdateSettings({ activeModelId: modelId });
       pushToast("success", "Local AI model loaded", `${status.activeModelName} is ready offline.`);
     } catch (err) {
+      backend.getRuntimeStatus().then(setRuntimeStatus).catch(() => {});
       pushToast("error", "Could not start model", err instanceof Error ? err.message : String(err));
     } finally {
       setStartingModelId(null);

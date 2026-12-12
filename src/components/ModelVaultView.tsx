@@ -169,6 +169,23 @@ export const ModelVaultView: React.FC<ModelVaultViewProps> = ({
               </span>
             </div>
 
+            {runtimeStatus.lastError && !runtimeStatus.serverRunning && (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: 12,
+                  color: "var(--danger)",
+                  background: "var(--danger-soft)",
+                  border: "1px solid rgba(214, 104, 94, 0.25)",
+                  borderRadius: "var(--radius-sm)",
+                  padding: "6px 10px",
+                  maxWidth: 640,
+                }}
+              >
+                <strong>Engine notice:</strong> {runtimeStatus.lastError}
+              </div>
+            )}
+
             {runtimeInstall && (
               <div style={{ marginTop: 8, maxWidth: 480 }}>
                 <div
